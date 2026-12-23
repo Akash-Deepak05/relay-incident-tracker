@@ -59,6 +59,30 @@ test('report, edit, resolve, reload, view activity and delete', async ({ page })
   await expect(page.locator('.event').filter({ hasText: title })).toHaveCount(0);
 });
 
+test('a stale tab gets a conflict and only the accepted note reaches the timeline', async ({ page, context }) => {
+  const other = await context.newPage();
+  await other.goto('/');
+  const incident = 'Elevated API latency';
+  const open = tab => tab.getByRole('button', { name: new RegExp(incident) }).click();
+  await open(page);
+  await open(other);
+  await page.getByLabel('Update note').fill('Rollback started');
+  await other.getByLabel('Update note').fill('Conflicting note');
+  await page.getByText('Post update').click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+
+  const response = other.waitForResponse(r => r.request().method() === 'PATCH');
+  await other.getByText('Post update').click();
+  expect((await response).status()).toBe(409);
+  await expect(other.getByRole('alert')).toContainText('This incident changed');
+  await expect(other.getByLabel('Update note')).toHaveValue('Conflicting note');
+
+  await other.reload();
+  await open(other);
+  await expect(other.getByRole('dialog')).toContainText('Rollback started');
+  await expect(other.getByRole('dialog')).not.toContainText('Conflicting note');
+});
+
 test('mobile layout and initial fetch recovery', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.route('**/api/incidents', route => route.abort(), { times: 1 });

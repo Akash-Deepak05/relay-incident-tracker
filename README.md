@@ -79,13 +79,31 @@ npx playwright install chromium
 npm run test:e2e
 ```
 
-- Six Node test runner and Supertest cases exercise real MongoDB writes, validation, simultaneous creation, conflicting updates, timeline integrity, reopening, deletion and immediate restart persistence.
-- Three Playwright cases exercise the built client on port 4175, including filters, pagination, the report-to-resolution workflow, reload, activity, deletion, a mobile viewport and recovery after a failed fetch.
+- Seven [API and database tests](tests/api.test.js) use the Node test runner and Supertest to exercise real MongoDB writes, validation, simultaneous creation, conflicting updates, description edits, timeline integrity, reopening, deletion and immediate restart persistence.
+- Four [Playwright tests](tests/workflow.spec.js) exercise the built client on port 4175, including filters, pagination, the report-to-resolution workflow, conflicting edits across two tabs, reload, activity, deletion, a mobile viewport and recovery after a failed fetch.
 - Both suites create isolated databases and ignore `MONGODB_URI`. To use an installed Chrome browser instead of downloading Chromium, set `PW_CHANNEL=chrome` in the environment. Set `CAPTURE=1` to regenerate the screenshots during browser testing.
 
-## Development tools
+## AI development experience with Code0
 
-Codex assisted with planning, implementation, debugging, tests and documentation. The [design walkthrough](docs/design.md) explains two defects found during verification and how the tests reproduce them.
+The [Code0 VS Code extension](https://marketplace.visualstudio.com/items?itemName=frigga.code0) indexed Relay at commit `863d96c`. Its Graph, Functions and Git Tree views guided three reviews. Code0 Chat could not start its provider on Windows, so the findings below come from those views and independent checks. Codex assisted with planning, implementation, debugging, tests and documentation.
+
+### 1. Preserve the description when posting a note
+
+Code0’s **Functions** view mapped the incident board from `main.jsx` through `IncidentDialog.jsx` to `api.js`. The **Files graph** showed five consumers of [the shared schema](shared/incident.js), including both the dialog and the Express router. That made both validation steps worth checking.
+
+Parsing the same update twice confirmed that an omitted description stays absent. An explicit empty string survives parsing. A new [API regression test](tests/api.test.js) reads MongoDB after each operation and confirms that posting a note preserves the description while deliberately clearing it leaves the note intact.
+
+### 2. Prevent stale edits from overwriting newer updates
+
+Code0 grouped five routes under **Incident tracking API**. Opening the [API commit](https://github.com/Akash-Deepak05/relay-incident-tracker/commit/2817fa2d2200a2628c977a10b6efd58281f5b13e) in **Git Tree** exposed two separate checks in [the router](server/incidents.js). The initial comparison catches an already stale version. Matching the ID and version again in the MongoDB write covers changes between the read and the write.
+
+A new [two-tab Playwright test](tests/workflow.spec.js) submitted different notes from the same version. The second tab received HTTP 409 and retained its unsaved draft. After reload, only the accepted note appeared in the timeline. The API suite also verified that a stale delete cannot remove the updated record.
+
+### 3. Check restart durability and test isolation
+
+The **Functions** view linked `database.js` to startup and seeding. **Git Tree** paired the [journal acknowledgement change](https://github.com/Akash-Deepak05/relay-incident-tracker/commit/77879756039f07555fedbb405c41f9f81b867fde) with its restart test. Reviewing the diff showed where the persistent local connection requests `j: true` and how the test supplies its own database directory.
+
+Both suites passed with `MONGODB_URI` set to an unreachable local endpoint. The restart test reopened the same temporary directory, confirmed that reseeding was skipped and matched all 16 records against the pre-shutdown response. The [design walkthrough](docs/design.md) explains the original data-loss bug.
 
 ## Limitations
 

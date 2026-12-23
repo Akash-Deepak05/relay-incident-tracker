@@ -96,6 +96,19 @@ test('notes preserve descriptions, status changes persist and incidents can reop
   assert.equal(list.body[0]._id, body._id);
 });
 
+test('an omitted description survives a note, while an explicit empty string clears it', async () => {
+  const { headers: { location }, body } = await api.post('/api/incidents').send(report).expect(201);
+  await api.patch(location).send({ version: 1, status: body.status, note: 'Checking workers' }).expect(200);
+  const read = () => incidents.findOne({ _id: body._id });
+  assert.equal((await read()).description, report.description);
+
+  await api.patch(location).send({ version: 2, description: '' }).expect(200);
+  const cleared = await read();
+  assert.equal(cleared.description, '');
+  assert.equal(cleared.history.at(-2).note, 'Checking workers');
+  assert.equal(cleared.history.at(-1).summary, 'Description edited');
+});
+
 test('concurrent edits have one winner and stale deletes are rejected', async () => {
   const { headers: { location }, body } = await api.post('/api/incidents').send(report);
   const results = await Promise.all(['First', 'Second'].map(note =>
