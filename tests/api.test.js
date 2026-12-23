@@ -1,5 +1,8 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import request from 'supertest';
 import { createApp } from '../server/app.js';
 import { connectDatabase } from '../server/database.js';
@@ -16,6 +19,30 @@ before(async () => {
   api = request(createApp(database.db));
 });
 after(async () => database?.close());
+
+test('local development retains every write across an immediate restart', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'relay-restart-'));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
+  const options = { development: true, directory };
+  const first = await connectDatabase(options);
+  let initial;
+  try {
+    await seedIfEmpty(first.db);
+    const app = request(createApp(first.db));
+    await app.post('/api/incidents').send(report).expect(201);
+    initial = (await app.get('/api/incidents').expect(200)).body;
+    assert.equal(initial.length, 16);
+  } finally {
+    await first.close();
+  }
+  const second = await connectDatabase(options);
+  try {
+    assert.equal(await seedIfEmpty(second.db), false);
+    await request(createApp(second.db)).get('/api/incidents').expect(200, initial);
+  } finally {
+    await second.close();
+  }
+});
 
 test('fresh database starts empty and simultaneous reports get unique IDs', async () => {
   await api.get('/api/incidents').expect(200, []);
