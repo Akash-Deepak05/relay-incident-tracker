@@ -79,31 +79,31 @@ npx playwright install chromium
 npm run test:e2e
 ```
 
-- Seven [API and database tests](tests/api.test.js) use the Node test runner and Supertest to exercise real MongoDB writes, validation, simultaneous creation, conflicting updates, description edits, timeline integrity, reopening, deletion and immediate restart persistence.
+- Nine [API and database tests](tests/api.test.js) use the Node test runner and Supertest to exercise real MongoDB writes, validation, simultaneous creation, conflicting updates, description edits, timeline integrity, reopening, deletion and persistence across a restart.
 - Four [Playwright tests](tests/workflow.spec.js) exercise the built client on port 4175, including filters, pagination, the report-to-resolution workflow, conflicting edits across two tabs, reload, activity, deletion, a mobile viewport and recovery after a failed fetch.
 - Both suites create isolated databases and ignore `MONGODB_URI`. To use an installed Chrome browser instead of downloading Chromium, set `PW_CHANNEL=chrome` in the environment. Set `CAPTURE=1` to regenerate the screenshots during browser testing.
 
 ## AI development experience with Code0
 
-The [Code0 VS Code extension](https://marketplace.visualstudio.com/items?itemName=frigga.code0) indexed Relay at commit `863d96c`. Its Graph, Functions and Git Tree views guided three reviews. Code0 Chat could not start its provider on Windows, so the findings below come from those views and independent checks. Codex assisted with planning, implementation, debugging, tests and documentation.
+The [Code0 VS Code extension](https://marketplace.visualstudio.com/items?itemName=frigga.code0) helped trace the React form, Express routes and database setup using Graph, Functions and Git Tree. Code0 Chat then reviewed code excerpts and descriptions of the existing tests. The three reviews below led to new checks against the running API and MongoDB. Codex also assisted with implementation, debugging, testing and documentation.
 
-### 1. Preserve the description when posting a note
+### 1. Preserve descriptions when posting notes
 
-Code0’s **Functions** view mapped the incident board from `main.jsx` through `IncidentDialog.jsx` to `api.js`. The **Files graph** showed five consumers of [the shared schema](shared/incident.js), including both the dialog and the Express router. That made both validation steps worth checking.
+**Code0 Chat’s finding.** The [shared Zod schema](shared/incident.js) runs in both the React dialog and the API. The create schema defaults a missing description to an empty string. Keeping that default on PATCH could silently erase text when someone posts a note. Chat suggested testing `null` and whitespace separately.
 
-Parsing the same update twice confirmed that an omitted description stays absent. An explicit empty string survives parsing. A new [API regression test](tests/api.test.js) reads MongoDB after each operation and confirms that posting a note preserves the description while deliberately clearing it leaves the note intact.
+**Verification and outcome.** Parsing the update twice confirmed that `removeDefault()` keeps an omitted description out of MongoDB’s `$set`. The [API tests](tests/api.test.js) now check that `null` returns 400 and leaves the entire document unchanged, including its version and history. Whitespace trims to an empty string and clears the description. Posting a note alone preserves it.
 
-### 2. Prevent stale edits from overwriting newer updates
+### 2. Race an edit against a delete
 
-Code0 grouped five routes under **Incident tracking API**. Opening the [API commit](https://github.com/Akash-Deepak05/relay-incident-tracker/commit/2817fa2d2200a2628c977a10b6efd58281f5b13e) in **Git Tree** exposed two separate checks in [the router](server/incidents.js). The initial comparison catches an already stale version. Matching the ID and version again in the MongoDB write covers changes between the read and the write.
+**Code0 Chat’s finding.** The first version check in [the router](server/incidents.js) can detect an already stale request. The atomic MongoDB filter on `{ _id, version }` protects against a change after that read. The [two-tab browser test](tests/workflow.spec.js) covers competing edits. Chat suggested testing a DELETE against a PATCH for the same version as well.
 
-A new [two-tab Playwright test](tests/workflow.spec.js) submitted different notes from the same version. The second tab received HTTP 409 and retained its unsaved draft. After reload, only the accepted note appeared in the timeline. The API suite also verified that a stale delete cannot remove the updated record.
+**Verification and outcome.** A new [API test](tests/api.test.js) sends both requests concurrently and checks the stored result. If PATCH wins, DELETE returns 409 and the document contains the new note. If DELETE wins, PATCH returns 404 when the first read misses, or 409 when the conditional write misses. In a separate 30-run check against a local MongoDB process, all three response combinations occurred. Exactly one write succeeded in every run.
 
-### 3. Check restart durability and test isolation
+### 3. Verify persistence and isolate test data
 
-The **Functions** view linked `database.js` to startup and seeding. **Git Tree** paired the [journal acknowledgement change](https://github.com/Akash-Deepak05/relay-incident-tracker/commit/77879756039f07555fedbb405c41f9f81b867fde) with its restart test. Reviewing the diff showed where the persistent local connection requests `j: true` and how the test supplies its own database directory.
+**Code0 Chat’s finding.** Reopening the same database proves that records survive a normal restart. Chat pointed out that this alone says nothing about whether a temporary test database can see or change the saved records.
 
-Both suites passed with `MONGODB_URI` set to an unreachable local endpoint. The restart test reopened the same temporary directory, confirmed that reseeding was skipped and matched all 16 records against the pre-shutdown response. The [design walkthrough](docs/design.md) explains the original data-loss bug.
+**Verification and outcome.** The [restart test](tests/api.test.js) now closes a database containing 16 incidents, starts an empty temporary instance, writes a test-only incident there and closes it. Reopening the original directory returned all 16 records unchanged and skipped reseeding. Both test suites also passed with `MONGODB_URI` pointing to an unreachable local port. Crash recovery and power loss remain untested. The [design walkthrough](docs/design.md) covers the original Windows persistence issue.
 
 ## Limitations
 

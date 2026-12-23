@@ -20,7 +20,7 @@ before(async () => {
 });
 after(async () => database?.close());
 
-test('local development retains every write across an immediate restart', async t => {
+test('persistent records survive restart and remain isolated from an ephemeral database', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'relay-restart-'));
   t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
   const options = { development: true, directory };
@@ -35,6 +35,19 @@ test('local development retains every write across an immediate restart', async 
   } finally {
     await first.close();
   }
+
+  // A test run between development sessions must neither read nor alter the saved data.
+  const temporary = await connectDatabase({ ephemeral: true });
+  try {
+    const app = request(createApp(temporary.db));
+    await app.get('/api/incidents').expect(200, []);
+    const { body } = await app.post('/api/incidents').send({ ...report, title: 'Test only' }).expect(201);
+    assert.equal(body._id, 1);
+    await app.get('/api/incidents').expect(200, [body]);
+  } finally {
+    await temporary.close();
+  }
+
   const second = await connectDatabase(options);
   try {
     assert.equal(await seedIfEmpty(second.db), false);
@@ -109,6 +122,20 @@ test('an omitted description survives a note, while an explicit empty string cle
   assert.equal(cleared.history.at(-1).summary, 'Description edited');
 });
 
+test('null leaves the incident untouched while whitespace clears its description', async () => {
+  const { headers: { location }, body } = await api.post('/api/incidents').send(report).expect(201);
+  const read = () => incidents.findOne({ _id: body._id });
+  const before = await read();
+  await api.patch(location).send({ version: 1, description: null, note: 'Invalid edit' }).expect(400);
+  assert.deepEqual(await read(), before);
+
+  await api.patch(location).send({ version: 1, description: '  \t ' }).expect(200);
+  const after = await read();
+  assert.equal(after.description, '');
+  assert.equal(after.version, 2);
+  assert.equal(after.history.length, 2);
+});
+
 test('concurrent edits have one winner and stale deletes are rejected', async () => {
   const { headers: { location }, body } = await api.post('/api/incidents').send(report);
   const results = await Promise.all(['First', 'Second'].map(note =>
@@ -120,4 +147,24 @@ test('concurrent edits have one winner and stale deletes are rejected', async ()
   await api.delete(location).send({ version: 2 }).expect(204);
   await api.get(location).expect(404);
   assert.equal(await incidents.findOne({ _id: body._id }), null);
+});
+
+test('PATCH and DELETE competing for the same version cannot both succeed', async () => {
+  const { headers: { location }, body } = await api.post('/api/incidents').send(report).expect(201);
+  const [edit, removal] = await Promise.all([
+    api.patch(location).send({ version: 1, note: 'Retry complete' }),
+    api.delete(location).send({ version: 1 }),
+  ]);
+  const stored = await incidents.findOne({ _id: body._id });
+  if (removal.status === 204) {
+    // A delete before the initial read yields 404, one before the conditional write yields 409.
+    assert.ok([404, 409].includes(edit.status));
+    assert.equal(stored, null);
+  } else {
+    assert.equal(edit.status, 200);
+    assert.equal(removal.status, 409);
+    assert.equal(stored.version, 2);
+    assert.equal(stored.history.length, 2);
+    assert.equal(stored.history.at(-1).note, 'Retry complete');
+  }
 });
