@@ -1,0 +1,83 @@
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import request from 'supertest';
+import { createApp } from '../server/app.js';
+import { connectDatabase } from '../server/database.js';
+import { seedIfEmpty } from '../server/sample.js';
+
+let database, api, incidents;
+const report = {
+  title: '  Queue stalled  ', service: 'Workers', severity: 'High', description: 'Jobs waiting',
+};
+
+before(async () => {
+  database = await connectDatabase({ ephemeral: true });
+  incidents = database.db.collection('incidents');
+  api = request(createApp(database.db));
+});
+after(async () => database?.close());
+
+test('fresh database starts empty and simultaneous reports get unique IDs', async () => {
+  await api.get('/api/incidents').expect(200, []);
+  const responses = await Promise.all([1, 2, 3].map(() =>
+    api.post('/api/incidents').send(report).expect(201)
+  ));
+  assert.deepEqual(responses.map(r => r.body._id).sort(), [1, 2, 3]);
+  const { body, headers } = responses[0];
+  assert.equal(headers.location, '/api/incidents/' + body._id);
+  assert.equal(body.title, 'Queue stalled');
+  assert.equal(body.status, 'Investigating');
+  await api.get(headers.location).expect(200, body);
+  assert.equal(await seedIfEmpty(database.db), false);
+});
+
+test('rejects invalid input, unexpected keys, bad JSON and excessive payloads', async () => {
+  const count = await incidents.countDocuments();
+  for (const fields of [{ title: '   ' }, { service: {} }, { severity: 'Unknown' },
+    { status: 'Resolved' }, { version: 1 }, { description: 'x'.repeat(1501) }]) {
+    const { body } = await api.post('/api/incidents').send({ ...report, ...fields }).expect(400);
+    assert.ok(body.error);
+  }
+  await api.post('/api/incidents').send('abc').expect(415);
+  await api.post('/api/incidents').type('json').send('{').expect(400);
+  await api.post('/api/incidents').send({ description: 'x'.repeat(30000) }).expect(413);
+  assert.equal(await incidents.countDocuments(), count);
+});
+
+test('invalid IDs, unknown routes and missing records have distinct responses', async () => {
+  await api.get('/api/incidents/invalid').expect(400);
+  await api.get('/api/incidents/999').expect(404);
+  await api.get('/api/other').expect(404);
+});
+
+test('notes preserve descriptions, status changes persist and incidents can reopen', async () => {
+  const { headers: { location }, body } = await api.post('/api/incidents').send(report).expect(201);
+  for (const fields of [{}, { note: '  ' }, { status: 'Closed' }, { history: [] }]) {
+    await api.patch(location).send({ version: 1, ...fields }).expect(400);
+  }
+  await api.patch(location).send({ version: 1, note: '  Retry queued  ' }).expect(200);
+  const stored = await incidents.findOne({ _id: body._id });
+  assert.equal(stored.description, report.description);
+  assert.equal(stored.history.at(-1).note, 'Retry queued');
+  await api.patch(location).send({ version: 2, status: 'Resolved', severity: 'Low' }).expect(200);
+  const reopened = await api.patch(location).send({ version: 3, status: 'Investigating' }).expect(200);
+  assert.equal(reopened.body.history.length, 4);
+  assert.equal(reopened.body.severity, 'Low');
+  assert.equal(reopened.body.status, 'Investigating');
+  await api.get(location).expect(200, reopened.body);
+  const list = await api.get('/api/incidents').expect(200);
+  assert.equal(list.body[0]._id, body._id);
+});
+
+test('concurrent edits have one winner and stale deletes are rejected', async () => {
+  const { headers: { location }, body } = await api.post('/api/incidents').send(report);
+  const results = await Promise.all(['First', 'Second'].map(note =>
+    api.patch(location).send({ version: 1, note })
+  ));
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+  assert.equal((await incidents.findOne({ _id: body._id })).history.length, 2);
+  await api.delete(location).send({ version: 1 }).expect(409);
+  await api.delete(location).send({ version: 2 }).expect(204);
+  await api.get(location).expect(404);
+  assert.equal(await incidents.findOne({ _id: body._id }), null);
+});
